@@ -290,7 +290,7 @@ class SileroVADProcessor:
 
 class StreamingASREngine:
     """
-    Tries Moonshine → Whisper → Mock fallback.
+    Tries Faster-Whisper (GPU large-v3-turbo) → Moonshine → OpenAI Whisper → Mock fallback.
     Measures Time-to-First-Token (TTFT) at ns resolution.
     """
 
@@ -302,7 +302,33 @@ class StreamingASREngine:
 
     # ──────────────────────────────────────────────────
     def load_model(self) -> None:
-        # 1) Moonshine
+        # 1) Faster-Whisper (Preferred for Colab Pro L4/A100 & low-latency inference)
+        try:
+            from faster_whisper import WhisperModel                # type: ignore
+            import platform
+            default_cache = r"D:\ai_cache\whisper" if platform.system() == "Windows" else "~/.cache/whisper"
+            whisper_cache = os.environ.get("WHISPER_CACHE_DIR", os.path.expanduser(default_cache))
+
+            if self.device == "cuda":
+                model_size = os.environ.get("FASTER_WHISPER_MODEL", "large-v3-turbo")
+                compute_type = os.environ.get("FASTER_WHISPER_COMPUTE", "float16")
+            else:
+                model_size = os.environ.get("FASTER_WHISPER_MODEL", "tiny")
+                compute_type = os.environ.get("FASTER_WHISPER_COMPUTE", "int8")
+
+            self._model = WhisperModel(
+                model_size,
+                device=self.device,
+                compute_type=compute_type,
+                download_root=whisper_cache,
+            )
+            self.backend = f"faster-whisper-{model_size}"
+            print(f"[ASR] Faster-Whisper ({model_size}, {compute_type}) loaded on {self.device}.")
+            return
+        except Exception as exc:
+            print(f"[ASR] Faster-Whisper unavailable ({exc}), trying fallback...")
+
+        # 2) Moonshine
         try:
             import moonshine                                           # type: ignore
             self._model = moonshine.load_model(self.model_name, device=self.device)
@@ -312,14 +338,14 @@ class StreamingASREngine:
         except Exception:
             pass
 
-        # 2) Whisper
+        # 3) OpenAI Whisper
         try:
             import whisper                                             # type: ignore
             import platform
             default_cache = r"D:\ai_cache\whisper" if platform.system() == "Windows" else "~/.cache/whisper"
             whisper_cache = os.environ.get("WHISPER_CACHE_DIR", os.path.expanduser(default_cache))
             
-            # 🚀 GPU UPGRADE: If we have a Kaggle GPU, use 'small' for much better accuracy. Otherwise 'tiny' for CPU.
+            # 🚀 GPU UPGRADE: If we have a GPU, use 'small' for much better accuracy. Otherwise 'tiny' for CPU.
             model_size = "small" if self.device == "cuda" else "tiny"
             
             self._model = whisper.load_model(model_size, device=self.device, download_root=whisper_cache)
@@ -329,7 +355,7 @@ class StreamingASREngine:
         except Exception:
             pass
 
-        # 3) Mock
+        # 4) Mock
         self.backend = "mock"
         print("[ASR] Using mock transcription backend.")
 
@@ -346,7 +372,16 @@ class StreamingASREngine:
         """
         t0 = time.perf_counter_ns()
 
-        if self.backend == "moonshine":
+        if self.backend.startswith("faster-whisper"):
+            segments, _ = self._model.transcribe(                  # type: ignore
+                audio.astype(np.float32),
+                beam_size=1,
+                vad_filter=True,
+                language="en",
+            )
+            text = " ".join(seg.text.strip() for seg in segments).strip()
+            tokens = text.split()
+        elif self.backend == "moonshine":
             res = self._model.transcribe(audio, sample_rate=sample_rate)  # type: ignore
             text   = res.get("text", "")
             tokens = res.get("tokens", text.split())
