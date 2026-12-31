@@ -246,7 +246,12 @@ class ActionSerializer:
         )
 
     # ──────────────────────────────────────────────────
-    def create_type_payload(self, text: str) -> ActionPayload:
+    def create_type_payload(
+        self,
+        text: str,
+        norm_x: float = 0.0,
+        norm_y: float = 0.0,
+    ) -> ActionPayload:
         inputs: List[Union[Win32MouseInput, Win32KeybdInput]] = []
         for ch in text:
             sc = ord(ch)
@@ -257,7 +262,10 @@ class ActionSerializer:
                 wVk=0, wScan=sc,
                 dwFlags=int(KeybdInputFlags.KEYEVENTF_UNICODE | KeybdInputFlags.KEYEVENTF_KEYUP),
             ))
-        return self._make_payload(inputs, {"action": "type", "length": len(text)})
+        return self._make_payload(
+            inputs,
+            {"action": "type_text", "text": text, "length": len(text), "norm_pos": [norm_x, norm_y]},
+        )
 
     # ──────────────────────────────────────────────────
     def create_scroll_payload(
@@ -274,7 +282,7 @@ class ActionSerializer:
                 Win32MouseInput(dx=dx, dy=dy, mouseData=delta,
                                 dwFlags=int(MouseInputFlags.MOUSEEVENTF_WHEEL)),
             ],
-            {"action": "scroll", "delta": delta},
+            {"action": "scroll", "delta": delta, "norm_pos": [norm_x, norm_y]},
         )
 
     # ──────────────────────────────────────────────────
@@ -283,6 +291,7 @@ class ActionSerializer:
         decision: JevDecision,
         grounding: Dict[str, Any],
         text_to_type: str = "",
+        scroll_delta: int = -120,
     ) -> ActionPayload:
         nx = grounding.get("norm_x", 0.5)
         ny = grounding.get("norm_y", 0.5)
@@ -290,9 +299,9 @@ class ActionSerializer:
         if decision.action == ActionType.CLICK_ELEMENT:
             return self.create_click_payload(nx, ny)
         elif decision.action == ActionType.TYPE_TEXT:
-            return self.create_type_payload(text_to_type or "default text")
+            return self.create_type_payload(text_to_type or "default text", norm_x=nx, norm_y=ny)
         elif decision.action == ActionType.SCROLL:
-            return self.create_scroll_payload(nx, ny)
+            return self.create_scroll_payload(nx, ny, delta=scroll_delta)
         elif decision.action in (ActionType.CLOSE_APP, ActionType.LAUNCH_APP):
             return self.create_click_payload(nx, ny)  # click the close/launch target
         else:
