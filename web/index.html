@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Skydive — Open-Source 4-Tier Desktop Agent</title>
+<style>
+  body { font-family: 'Segoe UI', system-ui, sans-serif; background: #0B1120; color: #F8FAFC; margin: 0; padding: 22px; }
+  .card { max-width: 740px; margin: 0 auto; background: #111827; border: 1px solid #1F2937; border-radius: 14px; padding: 22px; box-shadow: 0 12px 30px rgba(0,0,0,0.45); }
+  h1 { margin: 0 0 4px; font-size: 22px; color: #38BDF8; }
+  p.sub { margin: 0 0 14px; color: #94A3B8; font-size: 13px; }
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 16px; }
+  .stat { background: #0F172A; border: 1px solid #1E293B; border-radius: 10px; padding: 10px; text-align: center; }
+  .stat .v { font-size: 18px; font-weight: 700; color: #34D399; }
+  .stat .k { font-size: 11px; color: #94A3B8; margin-top: 2px; }
+  .pill { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 12px; background: #1E293B; color: #38BDF8; margin-bottom: 12px; }
+  input[type=text] { width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 8px; border: 1px solid #334155; background: #0F172A; color: #F8FAFC; font-size: 14px; }
+  .row { display: flex; gap: 10px; margin-top: 10px; flex-wrap: wrap; }
+  button { padding: 10px 15px; border: none; border-radius: 8px; font-weight: 600; cursor: pointer; font-size: 13px; }
+  .primary { background: #0284C7; color: white; }
+  .green { background: #10B981; color: white; }
+  .green.active { background: #059669; box-shadow: 0 0 0 3px rgba(16,185,129,0.35); }
+  .red { background: #EF4444; color: white; }
+  #log { margin-top: 14px; background: #020617; border: 1px solid #1E293B; border-radius: 8px; padding: 12px; height: 210px; overflow-y: auto; font-family: Consolas, monospace; font-size: 12px; color: #CBD5E1; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Skydive — Open-Source 4-Tier Cascade</h1>
+  <p class="sub">Tier 0 Local (&lt;5ms) → Tier 1 Windows UIA + Small Open LLM (~250ms) → Tier 2 Vision Fallback → Jev Safety Policy. Press <b>Esc</b> anywhere to stop.</p>
+  <div id="providerBadge" class="pill">Connecting...</div>
+
+  <div class="stats">
+    <div class="stat"><div class="v" id="sT0">0</div><div class="k">Tier 0 Local ($0)</div></div>
+    <div class="stat"><div class="v" id="sT1">0</div><div class="k">Tier 1 UIA+LLM</div></div>
+    <div class="stat"><div class="v" id="sT2">0</div><div class="k">Tier 2 Vision</div></div>
+    <div class="stat"><div class="v" id="sLat">—</div><div class="k">Last Step Latency</div></div>
+  </div>
+
+  <div class="row">
+    <button id="vadBtn" class="green" onclick="toggleHandsFree()">Start Hands-Free Mic (Noise-Immune VAD)</button>
+    <button id="wakeBtn" class="primary" onclick="toggleWakeWord()">Wake Word: OFF</button>
+    <button id="srBtn" class="primary" onclick="toggleInstantSpeech()">Instant Browser Speech</button>
+    <button id="pttBtn" class="primary" onclick="toggleManualRec()">Record Clip</button>
+    <button id="ttsBtn" class="primary" onclick="toggleSpeech()">Voice Reply: ON</button>
+    <button class="red" onclick="sendStop()">STOP (Esc)</button>
+  </div>
+  <div style="margin-top:8px; display:flex; align-items:center; gap:10px; font-size:12px; color:#94A3B8;">
+    <span>Mic Level:</span>
+    <div style="flex:1; height:8px; background:#0F172A; border-radius:4px; overflow:hidden; border:1px solid #1E293B;">
+      <div id="micBar" style="width:0%; height:100%; background:#10B981; transition:width 60ms;"></div>
+    </div>
+    <span id="micInfo">idle</span>
+  </div>
+
+  <div class="row">
+    <input id="textCmd" type="text" placeholder="Type a command (e.g. 'open notepad' [T0], 'click search' [T1 UIA], 'open a new tab and search YouTube')" style="flex:1" onkeydown="if(event.key==='Enter') sendText()" />
+    <button class="primary" onclick="sendText()">Run Goal</button>
+  </div>
+
+  <div id="log"></div>
+</div>
+
+<script>
+const logEl = document.getElementById('log');
+const badge = document.getElementById('providerBadge');
+const localWs = new WebSocket(`ws://${location.host}/local_ws`);
+
+let speechEnabled = true;
+let wakeWordEnabled = false;
+let aiSpeaking = false;
+let preferredVoice = null;
+const tierCounts = { tier0_local: 0, tier1_uia_llm: 0, tier2_vision: 0 };
+
+function toggleWakeWord() {
+  wakeWordEnabled = !wakeWordEnabled;
+  const btn = document.getElementById('wakeBtn');
+  btn.textContent = wakeWordEnabled ? 'Wake Word: ON ("Skydive")' : 'Wake Word: OFF';
+  btn.style.background = wakeWordEnabled ? '#059669' : '#0284C7';
+  localWs.send(JSON.stringify({ type: 'set_wake_word', enabled: wakeWordEnabled }));
+  addLog(wakeWordEnabled ? 'Wake-Word Guard ON — start commands with "Skydive ..." (say "stop" anytime).' : 'Wake-Word Guard OFF.');
+}
+
+function pickBestVoice() {
+  const voices = window.speechSynthesis ? window.speechSynthesis.getVoices() : [];
+  if (!voices.length) return;
+  preferredVoice =
+    voices.find(v => /aria|jenny|natural|google us english/i.test(v.name) && v.lang.startsWith('en')) ||
+    voices.find(v => v.lang.startsWith('en')) ||
+    voices[0];
+}
+if (window.speechSynthesis) { pickBestVoice(); window.speechSynthesis.onvoiceschanged = pickBestVoice; }
+
+function speakText(text) {
+  if (!speechEnabled || !window.speechSynthesis || !text) return;
+  try {
+    window.speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    if (preferredVoice) u.voice = preferredVoice;
+    u.rate = 1.08;
+    u.onstart = () => { aiSpeaking = true; };
+    u.onend = () => { setTimeout(() => { aiSpeaking = false; }, 350); };
+    u.onerror = () => { aiSpeaking = false; };
+    window.speechSynthesis.speak(u);
+  } catch (e) { aiSpeaking = false; }
+}
+
+function toggleSpeech() {
+  speechEnabled = !speechEnabled;
+  document.getElementById('ttsBtn').textContent = speechEnabled ? 'Voice Reply: ON' : 'Voice Reply: OFF';
+  if (!speechEnabled && window.speechSynthesis) window.speechSynthesis.cancel();
+}
+
+function addLog(msg) {
+  const ts = new Date().toLocaleTimeString();
+  logEl.textContent += `[${ts}] ${msg}\n`;
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+localWs.onopen = () => addLog("Connected to Skydive 4-Tier Cascade engine.");
+localWs.onmessage = (ev) => {
+  const d = JSON.parse(ev.data);
+  if (d.type === 'provider_info') {
+    badge.textContent = d.summary;
+    badge.style.color = '#34D399';
+  }
+  if (d.type === 'metric') {
+    if (d.tier in tierCounts) tierCounts[d.tier] += 1;
+    document.getElementById('sT0').textContent = tierCounts.tier0_local;
+    document.getElementById('sT1').textContent = tierCounts.tier1_uia_llm;
+    document.getElementById('sT2').textContent = tierCounts.tier2_vision;
+    document.getElementById('sLat').textContent = `${Math.round(d.total_ms)}ms`;
+  }
+  if (d.type === 'speak') speakText(d.text);
+  if (d.type === 'stop_speech') { if (window.speechSynthesis) window.speechSynthesis.cancel(); aiSpeaking = false; }
+  if (d.type === 'set_voice_enabled') {
+    speechEnabled = !!d.enabled;
+    document.getElementById('ttsBtn').textContent = speechEnabled ? 'Voice Reply: ON' : 'Voice Reply: OFF';
+    if (!speechEnabled && window.speechSynthesis) window.speechSynthesis.cancel();
+  }
+  if (d.log) addLog(d.log);
+};
+
+function sendText() {
+  const el = document.getElementById('textCmd');
+  const text = el.value.trim();
+  if (!text) return;
+  localWs.send(JSON.stringify({ type: 'text_goal', text }));
+  addLog(`Goal: "${text}"`);
+  el.value = '';
+}
+function sendStop() { localWs.send(JSON.stringify({ type: 'interrupt' })); addLog("Sent STOP."); }
+
+function sendAudioBlob(blob) {
+  const r = new FileReader();
+  r.onloadend = () => {
+    localWs.send(JSON.stringify({ type: 'audio_goal', audio_b64: r.result, audio_mime: blob.type || 'audio/webm' }));
+    addLog(`Voice clip sent (${Math.round(blob.size / 1024)} KB)`);
+  };
+  r.readAsDataURL(blob);
+}
+
+let manualRec = null, manualChunks = [];
+async function toggleManualRec() {
+  const btn = document.getElementById('pttBtn');
+  if (manualRec && manualRec.state === 'recording') { manualRec.stop(); btn.textContent = 'Record Command'; return; }
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  manualChunks = [];
+  manualRec = new MediaRecorder(stream);
+  manualRec.ondataavailable = (e) => { if (e.data.size > 0) manualChunks.push(e.data); };
+  manualRec.onstop = () => { stream.getTracks().forEach(t => t.stop()); sendAudioBlob(new Blob(manualChunks, { type: manualRec.mimeType || 'audio/webm' })); };
+  manualRec.start();
+  btn.textContent = 'Stop & Send';
+  addLog("Recording...");
+}
+
+// ── Instant Browser SpeechRecognition (with auto-fallback to 16kHz WAV VAD on network error) ──
+const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+let srRunning = false, sr = null, srNetErrors = 0;
+const BARGE_IN_RE = /\b(stop|cancel|abort|halt)\b/i;
+
+function toggleInstantSpeech() {
+  const btn = document.getElementById('srBtn');
+  if (!SpeechRec) {
+    addLog("Browser SpeechRecognition unavailable — switching to 16kHz WAV VAD.");
+    if (!vadRunning) toggleHandsFree();
+    return;
+  }
+  if (srRunning) {
+    srRunning = false;
+    srNetErrors = 0;
+    if (sr) { try { sr.stop(); } catch (e) {} sr = null; }
+    btn.textContent = 'Instant Browser Speech (Chrome)';
+    btn.classList.remove('active');
+    addLog("Instant Browser Speech stopped.");
+    return;
+  }
+  if (vadRunning) toggleHandsFree();
+
+  srRunning = true;
+  srNetErrors = 0;
+  btn.textContent = 'Instant Speech LIVE';
+  btn.classList.add('active');
+  addLog("Instant Browser Speech active...");
+
+  function startSR() {
+    if (!srRunning) return;
+    sr = new SpeechRec();
+    sr.continuous = true;
+    sr.interimResults = true;
+    sr.lang = 'en-US';
+    sr.onresult = (ev) => {
+      srNetErrors = 0;
+      if (aiSpeaking) return;
+      for (let i = ev.resultIndex; i < ev.results.length; i++) {
+        const res = ev.results[i];
+        const transcript = (res[0]?.transcript || '').trim();
+        if (!transcript) continue;
+
+        if (BARGE_IN_RE.test(transcript) && transcript.split(/\s+/).length <= 3) {
+          sendStop();
+          return;
+        }
+        if (!res.isFinal) {
+          localWs.send(JSON.stringify({ type: 'interim_transcript', text: transcript }));
+        } else {
+          localWs.send(JSON.stringify({ type: 'text_goal', text: transcript }));
+          addLog(`Instant Voice: "${transcript}"`);
+        }
+      }
+    };
+    sr.onerror = (e) => {
+      if (e.error === 'network' || e.error === 'service-not-allowed') {
+        srNetErrors += 1;
+        if (srNetErrors >= 2) {
+          srRunning = false;
+          try { sr.stop(); } catch (_) {}
+          btn.textContent = 'Instant Browser Speech (Chrome)';
+          btn.classList.remove('active');
+          addLog("Browser blocked cloud SpeechRecognition ('network') — auto-switching to 16kHz Fast WAV VAD!");
+          if (!vadRunning) toggleHandsFree();
+          return;
+        }
+      } else if (e.error !== 'no-speech' && e.error !== 'aborted') {
+        addLog(`Instant Voice error (${e.error})`);
+      }
+    };
+    sr.onend = () => {
+      if (srRunning) setTimeout(startSR, 250);
+    };
+    try { sr.start(); } catch (e) {}
+  }
+  startSR();
+}
+
+// Pure-JS 16 kHz mono PCM WAV encoder (zero WebM header issues, tiny ~32 KB/sec payload)
+function encodeWav16k(floatChunks, inputRate) {
+  let totalLen = 0;
+  for (const c of floatChunks) totalLen += c.length;
+  const merged = new Float32Array(totalLen);
+  let off = 0;
+  for (const c of floatChunks) { merged.set(c, off); off += c.length; }
+
+  const ratio = inputRate / 16000;
+  const outLen = Math.max(1, Math.floor(totalLen / ratio));
+  const pcm = new Int16Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const s = Math.max(-1, Math.min(1, merged[Math.floor(i * ratio)] || 0));
+    pcm[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+  }
+
+  const buf = new ArrayBuffer(44 + pcm.length * 2);
+  const v = new DataView(buf);
+  const writeStr = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  writeStr(0, 'RIFF'); v.setUint32(4, 36 + pcm.length * 2, true); writeStr(8, 'WAVE');
+  writeStr(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, 16000, true); v.setUint32(28, 32000, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  writeStr(36, 'data'); v.setUint32(40, pcm.length * 2, true);
+  new Int16Array(buf, 44).set(pcm);
+  return new Blob([buf], { type: 'audio/wav' });
+}
+
+// Background-safe Audio-Thread VAD with 300-3400Hz Bandpass, Adaptive Room Noise Floor,
+// 250ms Minimum Voiced Duration (rejects clicks/coughs), 350ms Pre-Roll & 600ms Endpointing
+let vadRunning = false, vadStream = null, vadCtx = null, vadSource = null, vadHp = null, vadLp = null, vadProcessor = null, vadGain = null;
+let preRoll = [], speechFrames = [], speaking = false, voicedFramesCount = 0, silenceStart = 0, noiseFloor = 0.008;
+
+async function toggleHandsFree() {
+  const btn = document.getElementById('vadBtn');
+  if (vadRunning) {
+    vadRunning = false;
+    if (vadProcessor) { vadProcessor.disconnect(); vadProcessor.onaudioprocess = null; vadProcessor = null; }
+    if (vadGain) { vadGain.disconnect(); vadGain = null; }
+    if (vadLp) { vadLp.disconnect(); vadLp = null; }
+    if (vadHp) { vadHp.disconnect(); vadHp = null; }
+    if (vadSource) { vadSource.disconnect(); vadSource = null; }
+    if (vadStream) vadStream.getTracks().forEach(t => t.stop());
+    if (vadCtx) vadCtx.close();
+    preRoll = []; speechFrames = []; speaking = false; voicedFramesCount = 0; silenceStart = 0;
+    btn.textContent = 'Start Hands-Free Mic (Noise-Immune VAD)'; btn.classList.remove('active');
+    addLog("Hands-free mic stopped.");
+    return;
+  }
+  vadStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+  vadCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (vadCtx.state === 'suspended') await vadCtx.resume();
+  vadSource = vadCtx.createMediaStreamSource(vadStream);
+
+  // Layer 1: Hardware-rate 120-3400 Hz Human Speech Bandpass Filter (keeps vocal fundamentals, cuts 50/60Hz hum)
+  vadHp = vadCtx.createBiquadFilter();
+  vadHp.type = 'highpass';
+  vadHp.frequency.value = 120;
+  vadLp = vadCtx.createBiquadFilter();
+  vadLp.type = 'lowpass';
+  vadLp.frequency.value = 3400;
+
+  vadProcessor = vadCtx.createScriptProcessor(2048, 1, 1);
+  vadGain = vadCtx.createGain(); vadGain.gain.value = 0;
+
+  vadSource.connect(vadHp);
+  vadHp.connect(vadLp);
+  vadLp.connect(vadProcessor);
+  vadProcessor.connect(vadGain);
+  vadGain.connect(vadCtx.destination);
+
+  vadRunning = true;
+  noiseFloor = 0.004;
+  btn.textContent = 'Noise-Immune VAD LIVE (120-3400Hz)'; btn.classList.add('active');
+  addLog("Noise-Immune VAD active (120-3400Hz bandpass + adaptive room floor + live meter)!");
+
+  const MIN_THRESHOLD = 0.009, SNR_MULT = 2.2, SILENCE_MS = 600, PRE_ROLL_FRAMES = 8, MIN_VOICED_FRAMES = 3;
+  const micBar = document.getElementById('micBar');
+  const micInfo = document.getElementById('micInfo');
+  vadProcessor.onaudioprocess = (ev) => {
+    if (!vadRunning) return;
+    if (aiSpeaking) {
+      speaking = false; voicedFramesCount = 0; silenceStart = 0; speechFrames = []; preRoll = [];
+      return;
+    }
+    const chunk = new Float32Array(ev.inputBuffer.getChannelData(0));
+    let sum = 0;
+    for (let i = 0; i < chunk.length; i++) sum += chunk[i] * chunk[i];
+    const rms = Math.sqrt(sum / chunk.length);
+    const now = Date.now();
+    const dynamicThresh = Math.max(MIN_THRESHOLD, noiseFloor * SNR_MULT);
+
+    // Update live mic level meter
+    const pct = Math.min(100, Math.round((rms / 0.08) * 100));
+    micBar.style.width = pct + '%';
+    micBar.style.background = rms > dynamicThresh ? '#38BDF8' : '#10B981';
+    micInfo.textContent = `rms=${rms.toFixed(3)} / thr=${dynamicThresh.toFixed(3)}`;
+
+    if (rms > dynamicThresh) {
+      silenceStart = 0;
+      voicedFramesCount += 1;
+      if (!speaking) {
+        speaking = true;
+        speechFrames = [...preRoll, chunk];
+        addLog("Listening to speech...");
+      } else {
+        speechFrames.push(chunk);
+      }
+    } else if (speaking) {
+      speechFrames.push(chunk);
+      if (!silenceStart) silenceStart = now;
+      if (now - silenceStart > SILENCE_MS) {
+        const wasRealSpeech = voicedFramesCount >= MIN_VOICED_FRAMES;
+        const captured = speechFrames;
+        speaking = false;
+        voicedFramesCount = 0;
+        silenceStart = 0;
+        speechFrames = [];
+        preRoll = [];
+        if (wasRealSpeech && captured.length >= 5) {
+          const wavBlob = encodeWav16k(captured, vadCtx.sampleRate);
+          sendAudioBlob(wavBlob);
+        } else {
+          addLog("Ignored short click/noise.");
+        }
+      }
+    } else {
+      // Continuously adapt ambient room noise floor while idle
+      noiseFloor = Math.min(0.03, noiseFloor * 0.96 + rms * 0.04);
+      preRoll.push(chunk);
+      if (preRoll.length > PRE_ROLL_FRAMES) preRoll.shift();
+    }
+  };
+}
+</script>
+</body>
+</html>

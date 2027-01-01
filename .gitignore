@@ -1,6 +1,8 @@
 # Secrets (NEVER commit)
 .secret
 .env
+.env.*
+!.env.example
 
 # Python
 __pycache__/
@@ -9,6 +11,12 @@ __pycache__/
 dist/
 build/
 *.egg
+.pytest_cache/
+
+# Temp screenshots & runtime telemetry
+temp_screen.jpg
+.gradio/
+benchmarks/telemetry.jsonl
 
 # Virtual environments
 venv/
