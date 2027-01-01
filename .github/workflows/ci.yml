@@ -15,6 +15,6 @@ jobs:
         with:
           python-version: "3.11"
       - name: Install core test dependencies
-        run: pip install pytest pydantic aiohttp numpy
+        run: pip install pytest pydantic aiohttp numpy pillow
       - name: Run unit tests
         run: pytest -v
