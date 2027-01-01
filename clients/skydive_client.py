@@ -1,10 +1,14 @@
 """
 Windows Skydive Thin Client.
-Runs:
-  1. Transparent click-through Windows HUD overlay (clients/overlay.py) on the main thread
-  2. Local Browser Mic + Control Bridge (http://127.0.0.1:7862) with Hands-Free Auto-VAD
-  3. Persistent WebSocket connection to your free Colab/Kaggle Skydive server (wss://.../ws/skydive)
-  4. Fast screen capture (mss) + PyAutoGUI multi-step actuator + global Esc kill-switch
+Supports TWO backends from one sleek local controller (http://127.0.0.1:7862):
+  1. Direct Gemini 2.5 Flash + Jev Brain (DEFAULT — zero Colab, zero tunnel, native voice + screen!)
+  2. Colab / Kaggle WebSocket Server (optional open-source GPU backend)
+
+Features:
+  - Transparent click-through Windows HUD overlay (clients/overlay.py)
+  - Hands-Free Auto-VAD browser mic + Manual Record + Text Goal
+  - Fast mss screen capture + PyAutoGUI multi-step actuator
+  - Global Esc kill-switch + Jev destructive-action confirmation
 """
 from __future__ import annotations
 import sys
@@ -26,6 +30,7 @@ from aiohttp import web
 import websockets
 
 from clients.overlay import SkydiveOverlay
+from av_pipeline.gemini_skydive import GeminiJevSkydiveAgent, GeminiSkydiveSession
 
 
 LOCAL_UI_PORT = 7862
@@ -42,6 +47,13 @@ def capture_screen_b64(quality: int = 75) -> str:
     except Exception:
         from PIL import ImageGrab
         pil_img = ImageGrab.grab()
+
+    # Downscale slightly if > 1440px wide for ultra-fast API upload & token efficiency
+    if pil_img.width > 1440:
+        ratio = 1440.0 / pil_img.width
+        pil_img = pil_img.resize(
+            (1440, int(pil_img.height * ratio)), Image.Resampling.LANCZOS
+        )
 
     buf = io.BytesIO()
     pil_img.save(buf, format="JPEG", quality=quality, optimize=True)
@@ -69,7 +81,7 @@ def execute_skydive_step(step: Dict[str, Any], overlay: SkydiveOverlay) -> str:
 
     if box:
         overlay.show_highlight(box, label=target, color="#22D3EE", duration_ms=900)
-        time.sleep(0.22)  # Brief visual flash so user sees where Skydive is about to act
+        time.sleep(0.20)  # Brief visual flash so user sees where Skydive is about to act
 
     if action == "click":
         if nx > 0 or ny > 0:
@@ -129,14 +141,17 @@ _MIC_BRIDGE_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
-<title>Skydive Voice Controller</title>
+<title>Skydive — Gemini 2.5 Flash + Jev</title>
 <style>
   body { font-family: 'Segoe UI', system-ui, sans-serif; background: #0B1120; color: #F8FAFC; margin: 0; padding: 24px; }
-  .card { max-width: 680px; margin: 0 auto; background: #111827; border: 1px solid #1F2937; border-radius: 14px; padding: 22px; box-shadow: 0 12px 30px rgba(0,0,0,0.4); }
+  .card { max-width: 700px; margin: 0 auto; background: #111827; border: 1px solid #1F2937; border-radius: 14px; padding: 22px; box-shadow: 0 12px 30px rgba(0,0,0,0.4); }
   h1 { margin: 0 0 6px; font-size: 22px; color: #38BDF8; }
-  p.sub { margin: 0 0 18px; color: #94A3B8; font-size: 13px; }
+  p.sub { margin: 0 0 16px; color: #94A3B8; font-size: 13px; }
   label { display: block; font-size: 12px; color: #94A3B8; margin-bottom: 6px; }
-  input[type=text] { width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 8px; border: 1px solid #334155; background: #0F172A; color: #F8FAFC; font-size: 14px; }
+  input[type=text], input[type=password] { width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 8px; border: 1px solid #334155; background: #0F172A; color: #F8FAFC; font-size: 14px; }
+  .tabs { display: flex; gap: 8px; margin-bottom: 14px; }
+  .tab { padding: 8px 14px; border-radius: 8px; background: #1E293B; color: #94A3B8; cursor: pointer; font-size: 13px; font-weight: 600; border: 1px solid transparent; }
+  .tab.active { background: #0C4A6E; color: #E0F2FE; border-color: #38BDF8; }
   .row { display: flex; gap: 10px; margin-top: 12px; flex-wrap: wrap; }
   button { padding: 10px 16px; border: none; border-radius: 8px; font-weight: 600; cursor: pointer; font-size: 14px; }
   .primary { background: #0284C7; color: white; }
@@ -145,19 +160,34 @@ _MIC_BRIDGE_HTML = """<!DOCTYPE html>
   .green.active { background: #059669; box-shadow: 0 0 0 3px rgba(16,185,129,0.35); }
   .red { background: #EF4444; color: white; }
   .pill { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 12px; background: #1E293B; color: #38BDF8; margin-bottom: 12px; }
-  #log { margin-top: 16px; background: #020617; border: 1px solid #1E293B; border-radius: 8px; padding: 12px; height: 180px; overflow-y: auto; font-family: Consolas, monospace; font-size: 12px; color: #CBD5E1; white-space: pre-wrap; }
+  #log { margin-top: 16px; background: #020617; border: 1px solid #1E293B; border-radius: 8px; padding: 12px; height: 190px; overflow-y: auto; font-family: Consolas, monospace; font-size: 12px; color: #CBD5E1; white-space: pre-wrap; }
 </style>
 </head>
 <body>
 <div class="card">
-  <h1>Skydive Free — Voice &amp; Screen Controller</h1>
-  <p class="sub">Connects your Windows desktop to your free Colab/Kaggle GPU over WebSockets. Press <b>Esc</b> anywhere to stop immediately.</p>
-  <div id="connBadge" class="pill">Disconnected</div>
+  <h1>Skydive — Gemini 2.5 Flash + Jev</h1>
+  <p class="sub">Real-time voice + screen desktop agent with transparent HUD highlights &amp; Jev safety gating. Press <b>Esc</b> anywhere to stop immediately.</p>
+  <div id="connBadge" class="pill">Not Connected</div>
 
-  <label>Colab / Kaggle WebSocket URL (wss://xxxx.trycloudflare.com/ws/skydive)</label>
-  <div class="row" style="margin-top:0">
-    <input id="wsUrl" type="text" placeholder="wss://xxxx.trycloudflare.com/ws/skydive" style="flex:1" />
-    <button class="primary" onclick="connectCloud()">Connect</button>
+  <div class="tabs">
+    <div id="tabGemini" class="tab active" onclick="switchTab('gemini')">Gemini 2.5 Flash + Jev (Direct — No Colab)</div>
+    <div id="tabColab" class="tab" onclick="switchTab('colab')">Colab / Kaggle WebSocket</div>
+  </div>
+
+  <div id="panelGemini">
+    <label>Google AI Studio API Key (Free at aistudio.google.com/apikey)</label>
+    <div class="row" style="margin-top:0">
+      <input id="geminiKey" type="password" placeholder="AIzaSy... (or leave blank if GEMINI_API_KEY env var is set)" style="flex:1" />
+      <button class="primary" onclick="connectGemini()">Activate Gemini + Jev</button>
+    </div>
+  </div>
+
+  <div id="panelColab" style="display:none">
+    <label>Colab / Kaggle WebSocket URL (wss://xxxx.trycloudflare.com/ws/skydive)</label>
+    <div class="row" style="margin-top:0">
+      <input id="wsUrl" type="text" placeholder="wss://xxxx.trycloudflare.com/ws/skydive" style="flex:1" />
+      <button class="primary" onclick="connectCloud()">Connect Colab</button>
+    </div>
   </div>
 
   <div class="row">
@@ -179,6 +209,13 @@ const logEl = document.getElementById('log');
 const badge = document.getElementById('connBadge');
 const localWs = new WebSocket(`ws://${location.host}/local_ws`);
 
+function switchTab(mode) {
+  document.getElementById('panelGemini').style.display = mode === 'gemini' ? 'block' : 'none';
+  document.getElementById('panelColab').style.display = mode === 'colab' ? 'block' : 'none';
+  document.getElementById('tabGemini').classList.toggle('active', mode === 'gemini');
+  document.getElementById('tabColab').classList.toggle('active', mode === 'colab');
+}
+
 function addLog(msg) {
   const ts = new Date().toLocaleTimeString();
   logEl.textContent += `[${ts}] ${msg}\n`;
@@ -194,6 +231,11 @@ localWs.onmessage = (ev) => {
   }
   if (data.log) addLog(data.log);
 };
+
+function connectGemini() {
+  const api_key = document.getElementById('geminiKey').value.trim();
+  localWs.send(JSON.stringify({ type: 'connect_gemini', api_key }));
+}
 
 function connectCloud() {
   const url = document.getElementById('wsUrl').value.trim();
@@ -336,10 +378,18 @@ class SkydiveClientRuntime:
     def __init__(self, overlay: SkydiveOverlay) -> None:
         self.overlay = overlay
         self.loop: Optional[asyncio.AbstractEventLoop] = None
+        self.mode: str = "none"  # "gemini" or "colab"
         self.cloud_ws: Any = None
         self.local_ws: Optional[web.WebSocketResponse] = None
         self._cloud_task: Optional[asyncio.Task] = None
+        self._gemini_task: Optional[asyncio.Task] = None
         self._running_goal: bool = False
+
+        # Direct Gemini 2.5 Flash + Jev state
+        self.gemini_agent: Optional[GeminiJevSkydiveAgent] = None
+        self.gemini_session = GeminiSkydiveSession()
+        self._confirm_event: Optional[asyncio.Event] = None
+        self._confirm_approved: bool = False
 
     def schedule_interrupt(self) -> None:
         if self.loop:
@@ -362,9 +412,15 @@ class SkydiveClientRuntime:
 
     async def _send_interrupt(self) -> None:
         self._running_goal = False
+        self.gemini_session.stop()
+        if self._confirm_event:
+            self._confirm_approved = False
+            self._confirm_event.set()
+        if self._gemini_task and not self._gemini_task.done():
+            self._gemini_task.cancel()
         self.overlay.clear_highlight()
         self.overlay.set_status("Skydive: Interrupted", "#EF4444")
-        if self.cloud_ws:
+        if self.mode == "colab" and self.cloud_ws:
             try:
                 await self.cloud_ws.send(json.dumps({"type": "interrupt"}))
             except Exception:
@@ -372,12 +428,128 @@ class SkydiveClientRuntime:
         await self._log_ui("Goal interrupted.")
 
     async def _send_confirm(self, approved: bool) -> None:
-        if self.cloud_ws:
+        if self.mode == "gemini":
+            self._confirm_approved = approved
+            if self._confirm_event:
+                self._confirm_event.set()
+        elif self.mode == "colab" and self.cloud_ws:
             await self.cloud_ws.send(json.dumps({
                 "type": "confirm_response", "approved": approved
             }))
         await self._log_ui(f"Confirmation sent: {'APPROVED' if approved else 'CANCELLED'}")
 
+    async def _connect_gemini(self, api_key: str) -> None:
+        try:
+            agent = await asyncio.to_thread(GeminiJevSkydiveAgent, api_key or None)
+            self.gemini_agent = agent
+            self.mode = "gemini"
+            await self._set_cloud_badge(f"Active: {agent.model_id} + Jev", True)
+            self.overlay.set_status("Skydive: Gemini 2.5 Flash + Jev Ready", "#10B981")
+            await self._log_ui(f"Direct Gemini + Jev activated ({agent.model_id}, native audio+vision).")
+        except Exception as exc:
+            await self._set_cloud_badge("Gemini Key Error", False)
+            self.overlay.set_status("Skydive: Invalid Gemini Key", "#EF4444")
+            await self._log_ui(f"ERROR activating Gemini: {exc}")
+
+    async def _run_gemini_goal(
+        self,
+        text_goal: str = "",
+        audio_b64: Optional[str] = None,
+        audio_mime: str = "audio/webm",
+    ) -> None:
+        if not self.gemini_agent:
+            await self._log_ui("Activate Gemini + Jev first!")
+            return
+
+        self._running_goal = True
+        self.gemini_session.start(goal=text_goal, max_steps=8)
+        first_audio = audio_b64
+
+        try:
+            while self._running_goal and self.gemini_session.step_count < self.gemini_session.max_steps:
+                step_num = self.gemini_session.step_count + 1
+                self.overlay.set_status(
+                    f"Gemini + Jev: Thinking (step {step_num}/{self.gemini_session.max_steps})...",
+                    "#38BDF8",
+                )
+                img_b64 = await asyncio.to_thread(capture_screen_b64)
+
+                step = await asyncio.to_thread(
+                    self.gemini_agent.plan_next_step,
+                    img_b64,
+                    self.gemini_session,
+                    first_audio,
+                    audio_mime,
+                )
+                # Only send raw audio on step 1; subsequent steps use transcribed session.goal
+                if first_audio:
+                    first_audio = None
+                    heard = step.get("heard_command", "")
+                    if heard:
+                        await self._log_ui(f"Gemini Heard: \"{heard}\"")
+                        if heard.lower().strip(".!? ") in ("stop", "cancel", "abort", "halt"):
+                            await self._send_interrupt()
+                            return
+
+                if not self._running_goal:
+                    return
+
+                jev_tag = f" | {step['jev_summary']}" if step.get("jev_summary") else ""
+
+                # Jev Safety Gate confirmation
+                if step.get("status") == "need_confirmation":
+                    thought = step.get("thought", "Potentially destructive action")
+                    self.overlay.ask_confirmation(thought, box=step.get("box"))
+                    await self._log_ui(f"[JEV SAFETY GATE] Approve? {thought}{jev_tag}")
+                    self._confirm_event = asyncio.Event()
+                    self._confirm_approved = False
+                    await self._confirm_event.wait()
+                    self._confirm_event = None
+                    if not self._confirm_approved or not self._running_goal:
+                        self.gemini_session.stop()
+                        self._running_goal = False
+                        self.overlay.set_status("Skydive: Action Cancelled", "#F59E0B")
+                        return
+
+                action = step.get("action", "done")
+                thought = step.get("thought", "")
+
+                if action == "done" or step.get("status") == "done":
+                    if action == "annotate_only":
+                        res = await asyncio.to_thread(execute_skydive_step, step, self.overlay)
+                        await self._log_ui(f"Step {step_num} ({step['latency_ms']}ms): {res}{jev_tag}")
+                    self.gemini_session.stop()
+                    self._running_goal = False
+                    self.overlay.set_status(f"Done: {thought}", "#10B981")
+                    await self._log_ui(f"Completed ({step['latency_ms']}ms): {thought}{jev_tag}")
+                    return
+
+                # Execute normal step
+                self.gemini_session.record(step)
+                self.overlay.set_status(f"Step {step_num}: {thought}", "#22D3EE")
+                res = await asyncio.to_thread(execute_skydive_step, step, self.overlay)
+                await self._log_ui(
+                    f"Step {step_num} ({step['latency_ms']}ms): {res} — {thought}{jev_tag}"
+                )
+
+                # Brief pause for UI to update before next observation
+                await asyncio.sleep(0.50)
+
+            if self._running_goal:
+                self._running_goal = False
+                self.gemini_session.stop()
+                self.overlay.set_status("Skydive: Reached max steps", "#F59E0B")
+                await self._log_ui("Reached max steps.")
+
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            self._running_goal = False
+            self.gemini_session.stop()
+            self.overlay.set_status(f"Error: {str(exc)[:60]}", "#EF4444")
+            await self._log_ui(f"Gemini Error: {exc}")
+
+    # ── Optional Colab WebSocket backend ──
     async def _connect_cloud(self, url: str) -> None:
         if self._cloud_task and not self._cloud_task.done():
             self._cloud_task.cancel()
@@ -388,7 +560,6 @@ class SkydiveClientRuntime:
                 pass
             self.cloud_ws = None
 
-        # Normalize https:// -> wss:// if user pasted the tunnel base URL
         clean_url = url.strip()
         if clean_url.startswith("https://"):
             clean_url = "wss://" + clean_url[len("https://"):]
@@ -397,6 +568,7 @@ class SkydiveClientRuntime:
         if not clean_url.endswith("/ws/skydive"):
             clean_url = clean_url.rstrip("/") + "/ws/skydive"
 
+        self.mode = "colab"
         self._cloud_task = asyncio.create_task(self._cloud_receiver(clean_url))
 
     async def _cloud_receiver(self, ws_url: str) -> None:
@@ -405,8 +577,8 @@ class SkydiveClientRuntime:
             self.overlay.set_status("Skydive: Connecting...", "#F59E0B")
             async with websockets.connect(ws_url, max_size=20 * 1024 * 1024) as ws:
                 self.cloud_ws = ws
-                await self._set_cloud_badge("Connected to Cloud GPU", True)
-                self.overlay.set_status("Skydive: Connected & Ready", "#10B981")
+                await self._set_cloud_badge("Connected to Colab GPU", True)
+                self.overlay.set_status("Skydive: Colab Connected & Ready", "#10B981")
 
                 async for raw in ws:
                     msg = json.loads(raw)
@@ -414,21 +586,17 @@ class SkydiveClientRuntime:
 
                     if mtype == "ready":
                         await self._log_ui(f"Cloud Ready | ASR={msg.get('asr')} | VLM={msg.get('vlm')}")
-
                     elif mtype == "transcript":
                         txt = msg.get("text", "")
                         self.overlay.set_status(f"Goal: {txt}", "#38BDF8")
                         await self._log_ui(f"Transcript ({msg.get('asr_ms', 0)}ms): \"{txt}\"")
-
                     elif mtype == "status":
                         self.overlay.set_status(msg.get("message", "Thinking..."), "#38BDF8")
-
                     elif mtype == "confirm_required":
                         step = msg.get("step", {})
                         thought = step.get("thought", "Potentially destructive action")
                         self.overlay.ask_confirmation(thought, box=step.get("box"))
                         await self._log_ui(f"[SAFETY GATE] Waiting for approval: {thought}")
-
                     elif mtype == "step":
                         step = msg.get("step", {})
                         thought = step.get("thought", "")
@@ -438,28 +606,22 @@ class SkydiveClientRuntime:
                         await self._log_ui(
                             f"Step {idx} ({step.get('latency_ms', 0)}ms): {result_str} — {thought}"
                         )
-
-                        # If goal continues, wait briefly for UI to settle and send next frame
                         if self._running_goal and step.get("status") == "continue" and step.get("action") != "annotate_only":
                             await asyncio.sleep(0.55)
                             if self._running_goal and self.cloud_ws:
                                 img_b64 = await asyncio.to_thread(capture_screen_b64)
                                 await self.cloud_ws.send(json.dumps({
-                                    "type": "frame",
-                                    "image_b64": img_b64,
+                                    "type": "frame", "image_b64": img_b64
                                 }))
-
                     elif mtype == "done":
                         self._running_goal = False
                         done_msg = msg.get("message", "Done!")
                         self.overlay.set_status(f"Done: {done_msg}", "#10B981")
                         await self._log_ui(f"Completed: {done_msg}")
-
                     elif mtype == "interrupted":
                         self._running_goal = False
                         self.overlay.set_status("Skydive: Stopped", "#EF4444")
                         await self._log_ui(msg.get("message", "Interrupted"))
-
                     elif mtype == "error":
                         self._running_goal = False
                         err = msg.get("message", "Unknown error")
@@ -495,33 +657,49 @@ class SkydiveClientRuntime:
         await ws.prepare(request)
         self.local_ws = ws
 
+        # Auto-activate Gemini if GEMINI_API_KEY is already in the environment
+        if os.environ.get("GEMINI_API_KEY") and self.mode == "none":
+            await self._connect_gemini(os.environ["GEMINI_API_KEY"])
+
         async for msg in ws:
             if msg.type != web.WSMsgType.TEXT:
                 continue
             data = json.loads(msg.data)
             dtype = data.get("type", "")
 
-            if dtype == "connect":
+            if dtype == "connect_gemini":
+                await self._connect_gemini(data.get("api_key", ""))
+            elif dtype == "connect":
                 await self._connect_cloud(data.get("url", ""))
             elif dtype == "interrupt":
                 await self._send_interrupt()
             elif dtype in ("text_goal", "audio_goal"):
-                if not self.cloud_ws:
-                    await self._log_ui("Not connected to Cloud GPU yet! Paste URL and click Connect.")
-                    continue
-                self._running_goal = True
-                img_b64 = await asyncio.to_thread(capture_screen_b64)
-                payload: Dict[str, Any] = {
-                    "type": "start_goal",
-                    "image_b64": img_b64,
-                    "max_steps": 8,
-                }
-                if dtype == "text_goal":
-                    payload["text"] = data.get("text", "")
+                if self.mode == "gemini" and self.gemini_agent:
+                    if self._gemini_task and not self._gemini_task.done():
+                        self._gemini_task.cancel()
+                    self._gemini_task = asyncio.create_task(
+                        self._run_gemini_goal(
+                            text_goal=data.get("text", "") if dtype == "text_goal" else "",
+                            audio_b64=data.get("audio_b64") if dtype == "audio_goal" else None,
+                            audio_mime=data.get("audio_mime", "audio/webm"),
+                        )
+                    )
+                elif self.mode == "colab" and self.cloud_ws:
+                    self._running_goal = True
+                    img_b64 = await asyncio.to_thread(capture_screen_b64)
+                    payload: Dict[str, Any] = {
+                        "type": "start_goal",
+                        "image_b64": img_b64,
+                        "max_steps": 8,
+                    }
+                    if dtype == "text_goal":
+                        payload["text"] = data.get("text", "")
+                    else:
+                        payload["audio_b64"] = data.get("audio_b64", "")
+                        payload["audio_mime"] = data.get("audio_mime", "audio/webm")
+                    await self.cloud_ws.send(json.dumps(payload))
                 else:
-                    payload["audio_b64"] = data.get("audio_b64", "")
-                    payload["audio_mime"] = data.get("audio_mime", "audio/webm")
-                await self.cloud_ws.send(json.dumps(payload))
+                    await self._log_ui("Activate Gemini + Jev (or connect Colab) first!")
 
         return ws
 
@@ -548,7 +726,6 @@ class SkydiveClientRuntime:
         print(f"[Skydive Client] Local controller running at http://127.0.0.1:{LOCAL_UI_PORT}")
         webbrowser.open(f"http://127.0.0.1:{LOCAL_UI_PORT}")
 
-        # Run forever
         await asyncio.Future()
 
 
