@@ -30,7 +30,7 @@ from aiohttp import web
 import websockets
 
 from clients.overlay import SkydiveOverlay
-from av_pipeline.gemini_skydive import GeminiJevSkydiveAgent, GeminiSkydiveSession
+from av_pipeline.gemini_skydive import GeminiJevSkydiveAgent, GeminiSkydiveSession, load_local_env
 
 
 LOCAL_UI_PORT = 7862
@@ -141,7 +141,7 @@ _MIC_BRIDGE_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
-<title>Skydive — Gemini 2.5 Flash + Jev</title>
+<title>Skydive — Gemini 3.5 Flash Lite + Jev</title>
 <style>
   body { font-family: 'Segoe UI', system-ui, sans-serif; background: #0B1120; color: #F8FAFC; margin: 0; padding: 24px; }
   .card { max-width: 700px; margin: 0 auto; background: #111827; border: 1px solid #1F2937; border-radius: 14px; padding: 22px; box-shadow: 0 12px 30px rgba(0,0,0,0.4); }
@@ -165,12 +165,12 @@ _MIC_BRIDGE_HTML = """<!DOCTYPE html>
 </head>
 <body>
 <div class="card">
-  <h1>Skydive — Gemini 2.5 Flash + Jev</h1>
+  <h1>Skydive — Gemini 3.5 Flash Lite + Jev</h1>
   <p class="sub">Real-time voice + screen desktop agent with transparent HUD highlights &amp; Jev safety gating. Press <b>Esc</b> anywhere to stop immediately.</p>
   <div id="connBadge" class="pill">Not Connected</div>
 
   <div class="tabs">
-    <div id="tabGemini" class="tab active" onclick="switchTab('gemini')">Gemini 2.5 Flash + Jev (Direct — No Colab)</div>
+    <div id="tabGemini" class="tab active" onclick="switchTab('gemini')">Gemini 3.5 Flash Lite + Jev (Direct — No Colab)</div>
     <div id="tabColab" class="tab" onclick="switchTab('colab')">Colab / Kaggle WebSocket</div>
   </div>
 
@@ -193,6 +193,7 @@ _MIC_BRIDGE_HTML = """<!DOCTYPE html>
   <div class="row">
     <button id="vadBtn" class="green" onclick="toggleHandsFree()">Start Hands-Free Mic</button>
     <button id="pttBtn" class="primary" onclick="toggleManualRec()">Record Command</button>
+    <button id="ttsBtn" class="primary" onclick="toggleSpeech()">Voice Reply: ON</button>
     <button class="red" onclick="sendStop()">STOP (Esc)</button>
   </div>
 
@@ -222,12 +223,65 @@ function addLog(msg) {
   logEl.scrollTop = logEl.scrollHeight;
 }
 
+let speechEnabled = true;
+let aiSpeaking = false;
+let preferredVoice = null;
+
+function pickBestVoice() {
+  const voices = window.speechSynthesis ? window.speechSynthesis.getVoices() : [];
+  if (!voices.length) return;
+  preferredVoice =
+    voices.find(v => /aria|jenny|natural|google us english/i.test(v.name) && v.lang.startsWith('en')) ||
+    voices.find(v => v.lang.startsWith('en')) ||
+    voices[0];
+}
+if (window.speechSynthesis) {
+  pickBestVoice();
+  window.speechSynthesis.onvoiceschanged = pickBestVoice;
+}
+
+function speakText(text) {
+  if (!speechEnabled || !window.speechSynthesis || !text) return;
+  try {
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(text);
+    if (preferredVoice) utter.voice = preferredVoice;
+    utter.rate = 1.08;
+    utter.pitch = 1.0;
+    utter.onstart = () => { aiSpeaking = true; };
+    utter.onend = () => { setTimeout(() => { aiSpeaking = false; }, 350); };
+    utter.onerror = () => { aiSpeaking = false; };
+    window.speechSynthesis.speak(utter);
+  } catch (e) {
+    aiSpeaking = false;
+  }
+}
+
+function toggleSpeech() {
+  speechEnabled = !speechEnabled;
+  const btn = document.getElementById('ttsBtn');
+  btn.textContent = speechEnabled ? 'Voice Reply: ON' : 'Voice Reply: OFF';
+  if (!speechEnabled && window.speechSynthesis) window.speechSynthesis.cancel();
+}
+
 localWs.onopen = () => addLog("Connected to local Windows Skydive bridge.");
 localWs.onmessage = (ev) => {
   const data = JSON.parse(ev.data);
   if (data.type === 'cloud_status') {
     badge.textContent = data.text;
     badge.style.color = data.connected ? '#34D399' : '#F87171';
+  }
+  if (data.type === 'speak') {
+    speakText(data.text);
+  }
+  if (data.type === 'stop_speech') {
+    if (window.speechSynthesis) window.speechSynthesis.cancel();
+    aiSpeaking = false;
+  }
+  if (data.type === 'set_voice_enabled') {
+    speechEnabled = !!data.enabled;
+    document.getElementById('ttsBtn').textContent = speechEnabled ? 'Voice Reply: ON' : 'Voice Reply: OFF';
+    if (!speechEnabled && window.speechSynthesis) window.speechSynthesis.cancel();
   }
   if (data.log) addLog(data.log);
 };
@@ -333,6 +387,11 @@ async function toggleHandsFree() {
 
   function loop() {
     if (!vadRunning) return;
+    // Pause mic detection while Skydive is speaking so it doesn't hear itself
+    if (aiSpeaking) {
+      requestAnimationFrame(loop);
+      return;
+    }
     analyser.getByteTimeDomainData(dataArr);
     let sum = 0;
     for (let i = 0; i < dataArr.length; i++) {
@@ -385,11 +444,12 @@ class SkydiveClientRuntime:
         self._gemini_task: Optional[asyncio.Task] = None
         self._running_goal: bool = False
 
-        # Direct Gemini 2.5 Flash + Jev state
+        # Direct Gemini 3.5 Flash Lite + Jev state
         self.gemini_agent: Optional[GeminiJevSkydiveAgent] = None
         self.gemini_session = GeminiSkydiveSession()
         self._confirm_event: Optional[asyncio.Event] = None
         self._confirm_approved: bool = False
+        self.voice_enabled: bool = True
 
     def schedule_interrupt(self) -> None:
         if self.loop:
@@ -398,6 +458,25 @@ class SkydiveClientRuntime:
     def schedule_confirm(self, approved: bool) -> None:
         if self.loop:
             asyncio.run_coroutine_threadsafe(self._send_confirm(approved), self.loop)
+
+    def schedule_toggle_voice(self, enabled: bool) -> None:
+        self.voice_enabled = enabled
+        if self.loop:
+            asyncio.run_coroutine_threadsafe(self._sync_voice_flag(enabled), self.loop)
+
+    async def _sync_voice_flag(self, enabled: bool) -> None:
+        if self.local_ws and not self.local_ws.closed:
+            await self.local_ws.send_json({"type": "set_voice_enabled", "enabled": enabled})
+
+    async def _speak(self, text: str) -> None:
+        if not self.voice_enabled or not text:
+            return
+        if self.local_ws and not self.local_ws.closed:
+            await self.local_ws.send_json({"type": "speak", "text": text})
+
+    async def _stop_speech(self) -> None:
+        if self.local_ws and not self.local_ws.closed:
+            await self.local_ws.send_json({"type": "stop_speech"})
 
     async def _log_ui(self, msg: str) -> None:
         print(f"[Skydive] {msg}")
@@ -413,12 +492,14 @@ class SkydiveClientRuntime:
     async def _send_interrupt(self) -> None:
         self._running_goal = False
         self.gemini_session.stop()
+        await self._stop_speech()
         if self._confirm_event:
             self._confirm_approved = False
             self._confirm_event.set()
         if self._gemini_task and not self._gemini_task.done():
             self._gemini_task.cancel()
         self.overlay.clear_highlight()
+        self.overlay.add_step("Stopped by user.", state="error", auto_hide_ms=4000)
         self.overlay.set_status("Skydive: Interrupted", "#EF4444")
         if self.mode == "colab" and self.cloud_ws:
             try:
@@ -444,7 +525,7 @@ class SkydiveClientRuntime:
             self.gemini_agent = agent
             self.mode = "gemini"
             await self._set_cloud_badge(f"Active: {agent.model_id} + Jev", True)
-            self.overlay.set_status("Skydive: Gemini 2.5 Flash + Jev Ready", "#10B981")
+            self.overlay.set_status(f"Skydive: {agent.model_id} + Jev Ready", "#10B981")
             await self._log_ui(f"Direct Gemini + Jev activated ({agent.model_id}, native audio+vision).")
         except Exception as exc:
             await self._set_cloud_badge("Gemini Key Error", False)
@@ -463,6 +544,10 @@ class SkydiveClientRuntime:
 
         self._running_goal = True
         self.gemini_session.start(goal=text_goal, max_steps=8)
+        if text_goal:
+            self.overlay.set_goal(text_goal)
+        else:
+            self.overlay.set_goal("Listening to voice command...")
         first_audio = audio_b64
 
         try:
@@ -486,6 +571,7 @@ class SkydiveClientRuntime:
                     first_audio = None
                     heard = step.get("heard_command", "")
                     if heard:
+                        self.overlay.set_goal(heard)
                         await self._log_ui(f"Gemini Heard: \"{heard}\"")
                         if heard.lower().strip(".!? ") in ("stop", "cancel", "abort", "halt"):
                             await self._send_interrupt()
@@ -500,6 +586,7 @@ class SkydiveClientRuntime:
                 if step.get("status") == "need_confirmation":
                     thought = step.get("thought", "Potentially destructive action")
                     self.overlay.ask_confirmation(thought, box=step.get("box"))
+                    await self._speak(f"Please confirm: {thought}")
                     await self._log_ui(f"[JEV SAFETY GATE] Approve? {thought}{jev_tag}")
                     self._confirm_event = asyncio.Event()
                     self._confirm_approved = False
@@ -508,7 +595,9 @@ class SkydiveClientRuntime:
                     if not self._confirm_approved or not self._running_goal:
                         self.gemini_session.stop()
                         self._running_goal = False
+                        self.overlay.add_step("Action cancelled.", state="warn", auto_hide_ms=4000)
                         self.overlay.set_status("Skydive: Action Cancelled", "#F59E0B")
+                        await self._speak("Action cancelled.")
                         return
 
                 action = step.get("action", "done")
@@ -517,16 +606,22 @@ class SkydiveClientRuntime:
                 if action == "done" or step.get("status") == "done":
                     if action == "annotate_only":
                         res = await asyncio.to_thread(execute_skydive_step, step, self.overlay)
+                        self.overlay.add_step(f"{thought}", state="done", auto_hide_ms=7000)
                         await self._log_ui(f"Step {step_num} ({step['latency_ms']}ms): {res}{jev_tag}")
+                    else:
+                        self.overlay.add_step(f"Done: {thought}", state="done", auto_hide_ms=6000)
                     self.gemini_session.stop()
                     self._running_goal = False
                     self.overlay.set_status(f"Done: {thought}", "#10B981")
+                    await self._speak(thought or "Done.")
                     await self._log_ui(f"Completed ({step['latency_ms']}ms): {thought}{jev_tag}")
                     return
 
                 # Execute normal step
                 self.gemini_session.record(step)
                 self.overlay.set_status(f"Step {step_num}: {thought}", "#22D3EE")
+                self.overlay.add_step(f"Step {step_num}: {thought}", state="active")
+                await self._speak(thought)
                 res = await asyncio.to_thread(execute_skydive_step, step, self.overlay)
                 await self._log_ui(
                     f"Step {step_num} ({step['latency_ms']}ms): {res} — {thought}{jev_tag}"
@@ -657,7 +752,8 @@ class SkydiveClientRuntime:
         await ws.prepare(request)
         self.local_ws = ws
 
-        # Auto-activate Gemini if GEMINI_API_KEY is already in the environment
+        # Auto-activate Gemini if GEMINI_API_KEY is in .env or Windows environment
+        load_local_env()
         if os.environ.get("GEMINI_API_KEY") and self.mode == "none":
             await self._connect_gemini(os.environ["GEMINI_API_KEY"])
 
@@ -735,6 +831,7 @@ def main() -> None:
     overlay = SkydiveOverlay(
         on_stop=lambda: runtime_ref["rt"].schedule_interrupt() if "rt" in runtime_ref else None,
         on_confirm=lambda ok: runtime_ref["rt"].schedule_confirm(ok) if "rt" in runtime_ref else None,
+        on_toggle_voice=lambda en: runtime_ref["rt"].schedule_toggle_voice(en) if "rt" in runtime_ref else None,
     )
     rt = SkydiveClientRuntime(overlay)
     runtime_ref["rt"] = rt
