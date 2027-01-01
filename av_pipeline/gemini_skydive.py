@@ -10,6 +10,7 @@ import json
 import time
 import base64
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from google import genai
@@ -19,6 +20,25 @@ try:
     from .brain import JevBrainRouter
 except Exception:
     JevBrainRouter = None  # type: ignore
+
+
+def load_local_env() -> None:
+    """Loads key=value pairs from the project's .env file into os.environ (without overwriting)."""
+    env_path = Path(__file__).resolve().parent.parent / ".env"
+    if not env_path.exists():
+        return
+    try:
+        for line in env_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k and v and not os.environ.get(k):
+                os.environ[k] = v
+    except Exception:
+        pass
 
 
 _GEMINI_SKYDIVE_SYSTEM = """You are Skydive, a real-time desktop computer-use agent running on Windows.
@@ -100,10 +120,11 @@ class GeminiJevSkydiveAgent:
         api_key: Optional[str] = None,
         model_id: Optional[str] = None,
     ) -> None:
+        load_local_env()
         self.api_key = (api_key or os.environ.get("GEMINI_API_KEY") or "").strip()
         if not self.api_key:
             raise ValueError("Missing GEMINI_API_KEY. Paste your free Google AI Studio key.")
-        self.model_id = model_id or os.environ.get("GEMINI_SKYDIVE_MODEL", "gemini-2.5-flash")
+        self.model_id = model_id or os.environ.get("GEMINI_SKYDIVE_MODEL", "gemini-3.5-flash-lite")
         self.client = genai.Client(api_key=self.api_key)
         self.jev = JevBrainRouter() if JevBrainRouter is not None else None
 
