@@ -1,0 +1,569 @@
+"""
+Windows Skydive Thin Client.
+Runs:
+  1. Transparent click-through Windows HUD overlay (clients/overlay.py) on the main thread
+  2. Local Browser Mic + Control Bridge (http://127.0.0.1:7862) with Hands-Free Auto-VAD
+  3. Persistent WebSocket connection to your free Colab/Kaggle Skydive server (wss://.../ws/skydive)
+  4. Fast screen capture (mss) + PyAutoGUI multi-step actuator + global Esc kill-switch
+"""
+from __future__ import annotations
+import sys
+import os
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import io
+import json
+import time
+import base64
+import ctypes
+import asyncio
+import threading
+import webbrowser
+from typing import Any, Dict, Optional
+
+from PIL import Image
+from aiohttp import web
+import websockets
+
+from clients.overlay import SkydiveOverlay
+
+
+LOCAL_UI_PORT = 7862
+
+
+def capture_screen_b64(quality: int = 75) -> str:
+    """Fast screenshot capture using mss (fallback to PIL.ImageGrab), JPEG compressed."""
+    try:
+        import mss  # type: ignore
+        with mss.mss() as sct:
+            monitor = sct.monitors[1]  # primary display
+            raw = sct.grab(monitor)
+            pil_img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+    except Exception:
+        from PIL import ImageGrab
+        pil_img = ImageGrab.grab()
+
+    buf = io.BytesIO()
+    pil_img.save(buf, format="JPEG", quality=quality, optimize=True)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def execute_skydive_step(step: Dict[str, Any], overlay: SkydiveOverlay) -> str:
+    """Highlights the target on the transparent HUD and executes the desktop action."""
+    import pyautogui
+    pyautogui.FAILSAFE = False
+
+    action = str(step.get("action", "done")).lower()
+    target = step.get("target_element", "") or action
+    box = step.get("box")
+    nx = float(step.get("norm_x", 0.0) or 0.0)
+    ny = float(step.get("norm_y", 0.0) or 0.0)
+
+    sw, sh = pyautogui.size()
+    abs_x = int(nx * sw)
+    abs_y = int(ny * sh)
+
+    if action == "annotate_only":
+        overlay.show_highlight(box, label=target, color="#A855F7", duration_ms=5000)
+        return f"Highlighted '{target}' on screen"
+
+    if box:
+        overlay.show_highlight(box, label=target, color="#22D3EE", duration_ms=900)
+        time.sleep(0.22)  # Brief visual flash so user sees where Skydive is about to act
+
+    if action == "click":
+        if nx > 0 or ny > 0:
+            pyautogui.moveTo(abs_x, abs_y, duration=0.12)
+            pyautogui.click()
+            return f"Clicked {target} ({abs_x}, {abs_y})"
+        return "Click skipped (no coordinates)"
+
+    if action == "double_click":
+        if nx > 0 or ny > 0:
+            pyautogui.moveTo(abs_x, abs_y, duration=0.12)
+            pyautogui.doubleClick()
+            return f"Double-clicked {target} ({abs_x}, {abs_y})"
+        return "Double-click skipped (no coordinates)"
+
+    if action == "right_click":
+        if nx > 0 or ny > 0:
+            pyautogui.moveTo(abs_x, abs_y, duration=0.12)
+            pyautogui.rightClick()
+            return f"Right-clicked {target} ({abs_x}, {abs_y})"
+        return "Right-click skipped (no coordinates)"
+
+    if action == "type_text":
+        text = str(step.get("text_to_type", "") or "")
+        if nx > 0 or ny > 0:
+            pyautogui.moveTo(abs_x, abs_y, duration=0.12)
+            pyautogui.click()
+            time.sleep(0.1)
+        if text:
+            pyautogui.write(text, interval=0.025)
+        if step.get("press_enter"):
+            pyautogui.press("enter")
+        return f"Typed '{text}'"
+
+    if action == "press_hotkey":
+        keys = step.get("hotkey") or []
+        if keys:
+            pyautogui.hotkey(*keys)
+            return f"Pressed hotkey {'+'.join(keys)}"
+        return "Hotkey skipped (empty)"
+
+    if action == "scroll":
+        delta = int(step.get("scroll_delta", -300) or -300)
+        if nx > 0 or ny > 0:
+            pyautogui.moveTo(abs_x, abs_y, duration=0.1)
+        pyautogui.scroll(delta)
+        return f"Scrolled {delta}"
+
+    if action == "wait":
+        time.sleep(0.8)
+        return "Waited for UI to settle"
+
+    return f"No-op ({action})"
+
+
+_MIC_BRIDGE_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Skydive Voice Controller</title>
+<style>
+  body { font-family: 'Segoe UI', system-ui, sans-serif; background: #0B1120; color: #F8FAFC; margin: 0; padding: 24px; }
+  .card { max-width: 680px; margin: 0 auto; background: #111827; border: 1px solid #1F2937; border-radius: 14px; padding: 22px; box-shadow: 0 12px 30px rgba(0,0,0,0.4); }
+  h1 { margin: 0 0 6px; font-size: 22px; color: #38BDF8; }
+  p.sub { margin: 0 0 18px; color: #94A3B8; font-size: 13px; }
+  label { display: block; font-size: 12px; color: #94A3B8; margin-bottom: 6px; }
+  input[type=text] { width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 8px; border: 1px solid #334155; background: #0F172A; color: #F8FAFC; font-size: 14px; }
+  .row { display: flex; gap: 10px; margin-top: 12px; flex-wrap: wrap; }
+  button { padding: 10px 16px; border: none; border-radius: 8px; font-weight: 600; cursor: pointer; font-size: 14px; }
+  .primary { background: #0284C7; color: white; }
+  .primary:hover { background: #0369A1; }
+  .green { background: #10B981; color: white; }
+  .green.active { background: #059669; box-shadow: 0 0 0 3px rgba(16,185,129,0.35); }
+  .red { background: #EF4444; color: white; }
+  .pill { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 12px; background: #1E293B; color: #38BDF8; margin-bottom: 12px; }
+  #log { margin-top: 16px; background: #020617; border: 1px solid #1E293B; border-radius: 8px; padding: 12px; height: 180px; overflow-y: auto; font-family: Consolas, monospace; font-size: 12px; color: #CBD5E1; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Skydive Free — Voice &amp; Screen Controller</h1>
+  <p class="sub">Connects your Windows desktop to your free Colab/Kaggle GPU over WebSockets. Press <b>Esc</b> anywhere to stop immediately.</p>
+  <div id="connBadge" class="pill">Disconnected</div>
+
+  <label>Colab / Kaggle WebSocket URL (wss://xxxx.trycloudflare.com/ws/skydive)</label>
+  <div class="row" style="margin-top:0">
+    <input id="wsUrl" type="text" placeholder="wss://xxxx.trycloudflare.com/ws/skydive" style="flex:1" />
+    <button class="primary" onclick="connectCloud()">Connect</button>
+  </div>
+
+  <div class="row">
+    <button id="vadBtn" class="green" onclick="toggleHandsFree()">Start Hands-Free Mic</button>
+    <button id="pttBtn" class="primary" onclick="toggleManualRec()">Record Command</button>
+    <button class="red" onclick="sendStop()">STOP (Esc)</button>
+  </div>
+
+  <div class="row">
+    <input id="textCmd" type="text" placeholder="Or type a multi-step goal (e.g. Open a new tab and search YouTube for lofi music)" style="flex:1" onkeydown="if(event.key==='Enter') sendText()" />
+    <button class="primary" onclick="sendText()">Run Goal</button>
+  </div>
+
+  <div id="log"></div>
+</div>
+
+<script>
+const logEl = document.getElementById('log');
+const badge = document.getElementById('connBadge');
+const localWs = new WebSocket(`ws://${location.host}/local_ws`);
+
+function addLog(msg) {
+  const ts = new Date().toLocaleTimeString();
+  logEl.textContent += `[${ts}] ${msg}\n`;
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+localWs.onopen = () => addLog("Connected to local Windows Skydive bridge.");
+localWs.onmessage = (ev) => {
+  const data = JSON.parse(ev.data);
+  if (data.type === 'cloud_status') {
+    badge.textContent = data.text;
+    badge.style.color = data.connected ? '#34D399' : '#F87171';
+  }
+  if (data.log) addLog(data.log);
+};
+
+function connectCloud() {
+  const url = document.getElementById('wsUrl').value.trim();
+  if (!url) return alert("Paste your wss://xxxx.trycloudflare.com/ws/skydive URL first!");
+  localWs.send(JSON.stringify({ type: 'connect', url }));
+}
+
+function sendText() {
+  const el = document.getElementById('textCmd');
+  const text = el.value.trim();
+  if (!text) return;
+  localWs.send(JSON.stringify({ type: 'text_goal', text }));
+  addLog(`Sent goal: "${text}"`);
+  el.value = '';
+}
+
+function sendStop() {
+  localWs.send(JSON.stringify({ type: 'interrupt' }));
+  addLog("Sent STOP interrupt.");
+}
+
+async function sendAudioBlob(blob) {
+  const reader = new FileReader();
+  reader.onloadend = () => {
+    localWs.send(JSON.stringify({
+      type: 'audio_goal',
+      audio_b64: reader.result,
+      audio_mime: blob.type || 'audio/webm'
+    }));
+    addLog(`Sent voice clip (${Math.round(blob.size / 1024)} KB)`);
+  };
+  reader.readAsDataURL(blob);
+}
+
+// ── Manual Record Button ──
+let manualRec = null;
+let manualChunks = [];
+async function toggleManualRec() {
+  const btn = document.getElementById('pttBtn');
+  if (manualRec && manualRec.state === 'recording') {
+    manualRec.stop();
+    btn.textContent = 'Record Command';
+    return;
+  }
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  manualChunks = [];
+  manualRec = new MediaRecorder(stream);
+  manualRec.ondataavailable = (e) => { if (e.data.size > 0) manualChunks.push(e.data); };
+  manualRec.onstop = () => {
+    stream.getTracks().forEach(t => t.stop());
+    const blob = new Blob(manualChunks, { type: manualRec.mimeType || 'audio/webm' });
+    sendAudioBlob(blob);
+  };
+  manualRec.start();
+  btn.textContent = 'Stop & Send';
+  addLog("Recording voice command...");
+}
+
+// ── Hands-Free Energy VAD Mode ──
+let vadRunning = false;
+let vadStream = null;
+let vadCtx = null;
+let vadRec = null;
+let vadChunks = [];
+let speaking = false;
+let silenceStart = 0;
+
+async function toggleHandsFree() {
+  const btn = document.getElementById('vadBtn');
+  if (vadRunning) {
+    vadRunning = false;
+    if (vadRec && vadRec.state === 'recording') vadRec.stop();
+    if (vadStream) vadStream.getTracks().forEach(t => t.stop());
+    if (vadCtx) vadCtx.close();
+    btn.textContent = 'Start Hands-Free Mic';
+    btn.classList.remove('active');
+    addLog("Hands-free mic stopped.");
+    return;
+  }
+  vadStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  vadCtx = new (window.AudioContext || window.webkitAudioContext)();
+  const source = vadCtx.createMediaStreamSource(vadStream);
+  const analyser = vadCtx.createAnalyser();
+  analyser.fftSize = 1024;
+  source.connect(analyser);
+  const dataArr = new Uint8Array(analyser.fftSize);
+
+  vadRunning = true;
+  btn.textContent = 'Hands-Free Listening (Click to Stop)';
+  btn.classList.add('active');
+  addLog("Hands-free VAD active — just speak naturally!");
+
+  const THRESHOLD = 0.028;
+  const SILENCE_MS = 1100;
+
+  function loop() {
+    if (!vadRunning) return;
+    analyser.getByteTimeDomainData(dataArr);
+    let sum = 0;
+    for (let i = 0; i < dataArr.length; i++) {
+      const v = (dataArr[i] - 128) / 128;
+      sum += v * v;
+    }
+    const rms = Math.sqrt(sum / dataArr.length);
+    const now = performance.now();
+
+    if (rms > THRESHOLD) {
+      silenceStart = 0;
+      if (!speaking) {
+        speaking = true;
+        vadChunks = [];
+        vadRec = new MediaRecorder(vadStream);
+        vadRec.ondataavailable = (e) => { if (e.data.size > 0) vadChunks.push(e.data); };
+        vadRec.onstop = () => {
+          const blob = new Blob(vadChunks, { type: vadRec.mimeType || 'audio/webm' });
+          if (blob.size > 2500) sendAudioBlob(blob);
+        };
+        vadRec.start();
+        addLog("Speech detected...");
+      }
+    } else if (speaking) {
+      if (!silenceStart) silenceStart = now;
+      if (now - silenceStart > SILENCE_MS) {
+        speaking = false;
+        silenceStart = 0;
+        if (vadRec && vadRec.state === 'recording') vadRec.stop();
+      }
+    }
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
+"""
+
+
+class SkydiveClientRuntime:
+    def __init__(self, overlay: SkydiveOverlay) -> None:
+        self.overlay = overlay
+        self.loop: Optional[asyncio.AbstractEventLoop] = None
+        self.cloud_ws: Any = None
+        self.local_ws: Optional[web.WebSocketResponse] = None
+        self._cloud_task: Optional[asyncio.Task] = None
+        self._running_goal: bool = False
+
+    def schedule_interrupt(self) -> None:
+        if self.loop:
+            asyncio.run_coroutine_threadsafe(self._send_interrupt(), self.loop)
+
+    def schedule_confirm(self, approved: bool) -> None:
+        if self.loop:
+            asyncio.run_coroutine_threadsafe(self._send_confirm(approved), self.loop)
+
+    async def _log_ui(self, msg: str) -> None:
+        print(f"[Skydive] {msg}")
+        if self.local_ws and not self.local_ws.closed:
+            await self.local_ws.send_json({"log": msg})
+
+    async def _set_cloud_badge(self, text: str, connected: bool) -> None:
+        if self.local_ws and not self.local_ws.closed:
+            await self.local_ws.send_json({
+                "type": "cloud_status", "text": text, "connected": connected
+            })
+
+    async def _send_interrupt(self) -> None:
+        self._running_goal = False
+        self.overlay.clear_highlight()
+        self.overlay.set_status("Skydive: Interrupted", "#EF4444")
+        if self.cloud_ws:
+            try:
+                await self.cloud_ws.send(json.dumps({"type": "interrupt"}))
+            except Exception:
+                pass
+        await self._log_ui("Goal interrupted.")
+
+    async def _send_confirm(self, approved: bool) -> None:
+        if self.cloud_ws:
+            await self.cloud_ws.send(json.dumps({
+                "type": "confirm_response", "approved": approved
+            }))
+        await self._log_ui(f"Confirmation sent: {'APPROVED' if approved else 'CANCELLED'}")
+
+    async def _connect_cloud(self, url: str) -> None:
+        if self._cloud_task and not self._cloud_task.done():
+            self._cloud_task.cancel()
+        if self.cloud_ws:
+            try:
+                await self.cloud_ws.close()
+            except Exception:
+                pass
+            self.cloud_ws = None
+
+        # Normalize https:// -> wss:// if user pasted the tunnel base URL
+        clean_url = url.strip()
+        if clean_url.startswith("https://"):
+            clean_url = "wss://" + clean_url[len("https://"):]
+        elif clean_url.startswith("http://"):
+            clean_url = "ws://" + clean_url[len("http://"):]
+        if not clean_url.endswith("/ws/skydive"):
+            clean_url = clean_url.rstrip("/") + "/ws/skydive"
+
+        self._cloud_task = asyncio.create_task(self._cloud_receiver(clean_url))
+
+    async def _cloud_receiver(self, ws_url: str) -> None:
+        try:
+            await self._log_ui(f"Connecting to {ws_url}...")
+            self.overlay.set_status("Skydive: Connecting...", "#F59E0B")
+            async with websockets.connect(ws_url, max_size=20 * 1024 * 1024) as ws:
+                self.cloud_ws = ws
+                await self._set_cloud_badge("Connected to Cloud GPU", True)
+                self.overlay.set_status("Skydive: Connected & Ready", "#10B981")
+
+                async for raw in ws:
+                    msg = json.loads(raw)
+                    mtype = msg.get("type", "")
+
+                    if mtype == "ready":
+                        await self._log_ui(f"Cloud Ready | ASR={msg.get('asr')} | VLM={msg.get('vlm')}")
+
+                    elif mtype == "transcript":
+                        txt = msg.get("text", "")
+                        self.overlay.set_status(f"Goal: {txt}", "#38BDF8")
+                        await self._log_ui(f"Transcript ({msg.get('asr_ms', 0)}ms): \"{txt}\"")
+
+                    elif mtype == "status":
+                        self.overlay.set_status(msg.get("message", "Thinking..."), "#38BDF8")
+
+                    elif mtype == "confirm_required":
+                        step = msg.get("step", {})
+                        thought = step.get("thought", "Potentially destructive action")
+                        self.overlay.ask_confirmation(thought, box=step.get("box"))
+                        await self._log_ui(f"[SAFETY GATE] Waiting for approval: {thought}")
+
+                    elif mtype == "step":
+                        step = msg.get("step", {})
+                        thought = step.get("thought", "")
+                        idx = step.get("step_index", "?")
+                        self.overlay.set_status(f"Step {idx}: {thought}", "#22D3EE")
+                        result_str = await asyncio.to_thread(execute_skydive_step, step, self.overlay)
+                        await self._log_ui(
+                            f"Step {idx} ({step.get('latency_ms', 0)}ms): {result_str} — {thought}"
+                        )
+
+                        # If goal continues, wait briefly for UI to settle and send next frame
+                        if self._running_goal and step.get("status") == "continue" and step.get("action") != "annotate_only":
+                            await asyncio.sleep(0.55)
+                            if self._running_goal and self.cloud_ws:
+                                img_b64 = await asyncio.to_thread(capture_screen_b64)
+                                await self.cloud_ws.send(json.dumps({
+                                    "type": "frame",
+                                    "image_b64": img_b64,
+                                }))
+
+                    elif mtype == "done":
+                        self._running_goal = False
+                        done_msg = msg.get("message", "Done!")
+                        self.overlay.set_status(f"Done: {done_msg}", "#10B981")
+                        await self._log_ui(f"Completed: {done_msg}")
+
+                    elif mtype == "interrupted":
+                        self._running_goal = False
+                        self.overlay.set_status("Skydive: Stopped", "#EF4444")
+                        await self._log_ui(msg.get("message", "Interrupted"))
+
+                    elif mtype == "error":
+                        self._running_goal = False
+                        err = msg.get("message", "Unknown error")
+                        self.overlay.set_status(f"Error: {err}", "#EF4444")
+                        await self._log_ui(f"ERROR: {err}")
+
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            self._running_goal = False
+            self.cloud_ws = None
+            await self._set_cloud_badge("Disconnected", False)
+            self.overlay.set_status("Skydive: Disconnected", "#EF4444")
+            await self._log_ui(f"Connection closed: {exc}")
+
+    async def _esc_watcher(self) -> None:
+        """Polls Windows Esc key (VK_ESCAPE = 0x1B) globally for instant kill-switch."""
+        user32 = getattr(ctypes, "windll", None)
+        if not user32:
+            return
+        while True:
+            if self._running_goal:
+                if ctypes.windll.user32.GetAsyncKeyState(0x1B) & 0x8000:
+                    await self._send_interrupt()
+                    await asyncio.sleep(0.4)
+            await asyncio.sleep(0.06)
+
+    async def _handle_index(self, request: web.Request) -> web.Response:
+        return web.Response(text=_MIC_BRIDGE_HTML, content_type="text/html")
+
+    async def _handle_local_ws(self, request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse(max_msg_size=20 * 1024 * 1024)
+        await ws.prepare(request)
+        self.local_ws = ws
+
+        async for msg in ws:
+            if msg.type != web.WSMsgType.TEXT:
+                continue
+            data = json.loads(msg.data)
+            dtype = data.get("type", "")
+
+            if dtype == "connect":
+                await self._connect_cloud(data.get("url", ""))
+            elif dtype == "interrupt":
+                await self._send_interrupt()
+            elif dtype in ("text_goal", "audio_goal"):
+                if not self.cloud_ws:
+                    await self._log_ui("Not connected to Cloud GPU yet! Paste URL and click Connect.")
+                    continue
+                self._running_goal = True
+                img_b64 = await asyncio.to_thread(capture_screen_b64)
+                payload: Dict[str, Any] = {
+                    "type": "start_goal",
+                    "image_b64": img_b64,
+                    "max_steps": 8,
+                }
+                if dtype == "text_goal":
+                    payload["text"] = data.get("text", "")
+                else:
+                    payload["audio_b64"] = data.get("audio_b64", "")
+                    payload["audio_mime"] = data.get("audio_mime", "audio/webm")
+                await self.cloud_ws.send(json.dumps(payload))
+
+        return ws
+
+    def start_background(self) -> None:
+        def _runner() -> None:
+            self.loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(self.loop)
+            self.loop.run_until_complete(self._serve())
+
+        t = threading.Thread(target=_runner, daemon=True)
+        t.start()
+
+    async def _serve(self) -> None:
+        app = web.Application()
+        app.router.add_get("/", self._handle_index)
+        app.router.add_get("/local_ws", self._handle_local_ws)
+
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", LOCAL_UI_PORT)
+        await site.start()
+
+        asyncio.create_task(self._esc_watcher())
+        print(f"[Skydive Client] Local controller running at http://127.0.0.1:{LOCAL_UI_PORT}")
+        webbrowser.open(f"http://127.0.0.1:{LOCAL_UI_PORT}")
+
+        # Run forever
+        await asyncio.Future()
+
+
+def main() -> None:
+    runtime_ref: Dict[str, SkydiveClientRuntime] = {}
+
+    overlay = SkydiveOverlay(
+        on_stop=lambda: runtime_ref["rt"].schedule_interrupt() if "rt" in runtime_ref else None,
+        on_confirm=lambda ok: runtime_ref["rt"].schedule_confirm(ok) if "rt" in runtime_ref else None,
+    )
+    rt = SkydiveClientRuntime(overlay)
+    runtime_ref["rt"] = rt
+    rt.start_background()
+    overlay.run()
+
+
+if __name__ == "__main__":
+    main()
